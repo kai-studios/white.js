@@ -1,6 +1,6 @@
 {
   "name": "white-js",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "A thin, fast framework on top of Express, built for sites and services that talk to each other",
   "license": "ISC",
   "repository": {
