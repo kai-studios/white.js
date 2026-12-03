@@ -53,6 +53,7 @@ The package exposes two binaries, `white` and `white-js`, both pointing at `bin/
 | `white plugin remove <name...>` | remove plugins |
 | `white routes` | list every route and the file it comes from |
 | `white make route <path> [--api] [--no-view]` | create a route and its view |
+| `white make middleware <folder>` | create a `_middleware.js` for `api/...` or `client/...` |
 | `white make plugin <name>` | create a local plugin and register it |
 | `white mesh status` | check that every peer answers and accepts our signature |
 | `white mesh keygen` | print a new random secret for a service link |
@@ -77,7 +78,9 @@ It is active only in `white run dev`. Turn it off with `dev: { reload: false }` 
 ```sh
 white make route about                 # server/routes/client/about.js + app/views/about.eta
 white make route "blog/[slug]"         # GET /blog/:slug, with req.params.slug passed to the view
+white make route "docs/[...path]"      # GET /docs/*path, req.params.path is an array
 white make route status --api          # server/routes/api/status.js, answers JSON
+white make middleware api/admin        # server/routes/api/admin/_middleware.js, runs before every route below it
 white make plugin analytics            # server/plugins/analytics.js, added to white.config.js
 ```
 
@@ -303,6 +306,71 @@ await cluster.close();
 
 Run the library's own tests with `npm test`.
 
+## Responses and errors
+
+Errors thrown in a route (`throw new NotFoundError()`, any `HttpError`, or an unexpected exception) become JSON or an HTML page, depending on who is asking:
+
+1. an explicit `Accept` header decides (a browser asks for `text/html`, an API client for `application/json`);
+2. with no preference (no header, or `*/*`, which is what `curl` and `fetch()` send) the request decides: anything under `/api`, a request with `X-Requested-With: XMLHttpRequest`, or a request with a JSON body gets JSON. `req.wantsJson` tells your own code the same.
+
+JSON errors look like `{ "error": "Not found", "requestId": "…" }` (plus `details` for validation errors). HTML errors use `views/<status>.eta` (`404.eta`, `500.eta`), then `views/error.eta`, then a built-in page. The views receive `{ status, message, requestId }`. A view that fails to render falls back to the built-in page, so one error never turns into another. In production the message of a 5xx is always `Internal error`.
+
+## Cookies
+
+`req.cookies` is always available. Set `cookies.secret` (or the `COOKIE_SECRET` environment variable; at least 16 characters) to sign cookies:
+
+```js
+res.secureCookie('sid', id, { signed: true, maxAge: 7 * 86_400_000 });  // httpOnly, sameSite=lax, secure in production
+const sid = req.signedCookies.sid;     // the value; false when the signature does not match; undefined when absent
+```
+
+A list of secrets rotates them: the first signs, all of them verify. `signed: true` without a secret throws instead of silently setting an unsigned cookie.
+
+## Static files and caching
+
+Files in `app/public` are served with compression and caching. `it.w.asset('/css/app.css')` adds a content hash (`/css/app.css?v=3f2a9c1d7e`); in production a file requested **with** such a hash is sent as `Cache-Control: public, max-age=31536000, immutable`, since its URL changes whenever its content does. Other files use `static.maxAge`. In development nothing is cached.
+
+```js
+export default {
+  static: { maxAge: '7d', versioned: '365d' },   // false: serve no static files
+  compression: true,                              // false: off (a CDN or proxy compresses); an object goes to the middleware
+};
+```
+
+## Behind a load balancer
+
+Node closes an idle keep-alive connection after 5 seconds, but most load balancers (AWS ALB, nginx upstreams, Cloudflare) keep them for 60 seconds. The balancer then sends a request over a connection that is just being closed and the client sees a sporadic 502. White.js therefore starts with `keepAliveTimeout: 65000` and `headersTimeout: 66000`, and lets you set all three server timeouts:
+
+```js
+export default {
+  server: { keepAliveTimeout: 65_000, headersTimeout: 66_000, requestTimeout: 30_000 },  // ms; null keeps Node's value
+};
+```
+
+`headersTimeout` must be larger than `keepAliveTimeout`.
+
+## TypeScript and editor support
+
+The package ships type declarations; nothing needs to be installed except `@types/express` in a TypeScript project. Plain JavaScript gets completion and checking too:
+
+```js
+// white.config.js
+import { defineConfig } from 'white-js';
+export default defineConfig({ security: { cors: { origin: ['https://app.example.com'] } } });
+
+// server/routes/api/users.js
+import { defineRoute } from 'white-js';
+export default defineRoute((router, ctx) => {
+  router.get('/', (req, res) => res.json({ total: ctx.cache.size }));   // router, ctx, req and res are all typed
+});
+```
+
+`definePlugin` does the same for plugins, and `white-js/test` is typed as well. The helpers return their argument unchanged; they only exist for the editor.
+
+## Configuration mistakes
+
+A misspelled setting would be ignored and the default used instead, which is hard to notice. A key that is one or two letters away from a real one is reported at start-up and by `white doctor`: `Unknown config key "plugin": did you mean "plugins"?`. Other unknown keys are left alone, because plugins may read their own settings from the config. Invalid values (a port out of range, `static.maxAge: 'forever'`, a `cookies.secret` that is too short) stop the start-up with every problem listed at once.
+
 ## Security settings
 
 ### `trustProxy`
@@ -317,6 +385,25 @@ export default {
 ```
 
 `trustProxy: true` is refused at start-up, because it would trust every header from every client. Accepted: a hop count, addresses or subnets, the keywords `loopback`, `linklocal`, `uniquelocal`, `{ hops }`, `{ proxies }`, or a function.
+
+### Cross-origin requests (CORS)
+
+Off by default. A browser app on another origin needs it to call your API:
+
+```js
+export default {
+  security: {
+    cors: {
+      origin: ['https://app.example.com', /\.example\.com$/],   // '*' (default), origins, RegExps, a function, or a list
+      credentials: true,                                       // cookies cross-origin; never together with origin '*'
+      paths: ['/api'],                                         // optional: only these URL prefixes
+      // methods, allowedHeaders, exposedHeaders, maxAge
+    },
+  },
+};
+```
+
+`cors: true` is the same as `{ origin: '*' }`, which is right for a public API without cookies. Unsafe settings are refused when the config is read: `credentials` with `'*'`, `origin: true` (it would answer every origin), and origins that are not written as `https://host` (no path, no trailing slash). Preflight requests are answered before the rate limiter and the CSRF check, so they never count against a client. `x-request-id` is always exposed, so a browser client can quote it in a bug report. Origins you list as strings are also trusted by the CSRF origin check, so an app you allowed to call the API can also post to it.
 
 ### Request ids
 
@@ -337,7 +424,24 @@ With `trusted`, an incoming id is used only when the connection comes from a tru
 
 ## Routes and plugins
 
-The rules for route files (groups, `[param]` syntax, priority, nested routers) are in [docs/routing.md](docs/routing.md). In short: `routes/api/` and `routes/client/` are the only groups, `/profile` is always tried before `/:id`, and unknown folders, bad parameter names and two files for one URL are reported at start-up and by `white doctor`.
+The rules for route files (groups, `[param]` and `[...rest]` syntax, priority, folder middleware, nested routers) are in [docs/routing.md](docs/routing.md). In short: `routes/api/` and `routes/client/` are the only groups, `/profile` is always tried before `/:id` and `/:id` before `/*rest`, and unknown folders, bad parameter names and two files for one URL are reported at start-up and by `white doctor`.
+
+```js
+// server/routes/api/items.js: export the method, no router needed
+export const GET = async (req, res) => res.json(await req.ctx.cache.wrap('items', loadItems, '30s'));
+export const POST = [validate({ body: schema }), (req, res) => res.status(201).json(create(req.valid.body))];
+```
+
+```js
+// server/routes/api/admin/_middleware.js: runs before every route in this folder and below it
+export default (router, ctx) => {
+  router.use((req, res, next) => (isAdmin(req) ? next() : next(new ForbiddenError())));
+};
+```
+
+Files and folders starting with `_` are never routes, so helpers can sit next to the routes that use them.
+
+Every request has `req.id`, `req.log`, `req.ctx` (the same `ctx` routes receive), `req.cookies`, `req.signedCookies` and `req.wantsJson`.
 
 Plugins are found relative to **your project**, never relative to White.js: npm packages (CommonJS or ESM-only, honouring `exports` and the `import`/`require` conditions), and relative or absolute paths. See [docs/plugins.md](docs/plugins.md).
 
@@ -378,12 +482,12 @@ Inside the app: `ctx.protocols` (read-only) exposes the registry and the compati
 ```
 bin/white.js        CLI entry point (the "bin" field in package.json)
 src/
-  index.js          public API
-  core/             app, lifecycle, resources, config, errors, proxy, request id, route scanner, plugin resolver and loader, logger
+  index.js          public API (index.d.ts: its types, test.d.ts: the types of white-js/test)
+  core/             app, lifecycle, resources, config, errors, define helpers, proxy, request id, route scanner, plugin resolver and loader, logger
   protocols/        registry, manifests, compatibility engine, project scanner
   migrations/       migration engine, ledger, journal and backups, diffs, authoring kit
   doctor/           read-only project diagnosis
-  http/             security, views, helpers, validation, built-in error page
+  http/             security, cors, content negotiation, views, helpers, validation, built-in error page
   mesh/             service-to-service: signing, client, circuit breaker, auth, events, peers
   cli/              command router, commands (run, install, plugin, routes, make, mesh, doctor, migrate, protocol), config editing
   dev/              live reload

@@ -65,6 +65,13 @@ export function createLifecycle({ app, config, log, resources, onListening }) {
 
   function listen() {
     server = http.createServer(app);
+    // Node closes idle keep-alive connections after 5 s, shorter than most load balancers keep
+    // them: the proxy then reuses a connection that is just being closed and the client sees a 502.
+    // The defaults (config.server) are above the usual 60 s balancer limit. null keeps Node's value.
+    const { keepAliveTimeout, headersTimeout, requestTimeout } = config.server ?? {};
+    if (Number.isFinite(keepAliveTimeout)) server.keepAliveTimeout = keepAliveTimeout;
+    if (Number.isFinite(headersTimeout)) server.headersTimeout = headersTimeout;
+    if (Number.isFinite(requestTimeout)) server.requestTimeout = requestTimeout;
     return new Promise((resolve, reject) => {
       const failed = (err) => {
         server.off('listening', ready);

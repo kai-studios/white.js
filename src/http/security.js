@@ -1,7 +1,9 @@
 import helmet from 'helmet';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
+import cookieParser from 'cookie-parser';
 import { HttpError } from '../core/errors.js';
+import { corsOrigins } from './cors.js';
 
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -34,7 +36,8 @@ export function securityHeaders({ security }, dev) {
 // header (curl, server-to-server) are not browser-driven and pass.
 export function originCheck({ security }) {
   if (!security.origin) return [];
-  const allowed = new Set(security.origin.allowed ?? []);
+  // origins that may call the API cross-origin (security.cors) may also post to it
+  const allowed = new Set([...(security.origin.allowed ?? []), ...corsOrigins(security.cors)]);
   const reject = (next) => next(new HttpError(403, 'Cross-origin request blocked'));
 
   return [
@@ -84,4 +87,11 @@ export function bodyParsers({ security }) {
     if (req.headers['x-white-signature']) req.rawBody = buf;
   };
   return [express.json({ limit, verify: keep }), express.urlencoded({ extended: false, limit, verify: keep })];
+}
+
+// req.cookies, and req.signedCookies when `cookies.secret` is set (a string, or a list of
+// secrets: the first signs, all verify, so a secret can be rotated). Without a secret,
+// res.cookie(name, value, { signed: true }) throws instead of silently not signing.
+export function cookieParsers({ cookies }) {
+  return [cookieParser(cookies?.secret ?? undefined)];
 }

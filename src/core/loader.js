@@ -8,9 +8,49 @@ import { RouteLoadError, PluginResolutionError } from './white-error.js';
 
 const imp = (file) => import(pathToFileURL(file).href);
 
+// HTTP methods a route file may export directly:  export const GET = (req, res) => { ... }
+export const HTTP_METHODS = Object.freeze(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+
+const isApiUrl = (urlPath) => urlPath === '/api' || urlPath.startsWith('/api/');
+
+// Every method + path a router really contains goes to ctx.routes (banner, `white routes`, doctor)
+function record(ctx, url, rel, router, mounts) {
+  for (const r of collectRoutes(router, mounts)) {
+    ctx.routes.push({
+      method: r.method,
+      path: (url === '/' ? '' : url) + (r.path === '/' ? '' : r.path) || '/',
+      file: rel,
+      ...(r.approximate && { approximate: true }),
+      ...(r.pattern && { pattern: true }),
+    });
+  }
+}
+
+// Registers `export const GET`, `POST`, ... of a route file on its router. Each export is a
+// handler or an array of handlers (middleware first, then the handler).
+function mountMethodExports(router, mod, rel, log) {
+  let count = 0;
+  for (const method of HTTP_METHODS) {
+    if (mod[method] === undefined) continue;
+    const handlers = [mod[method]].flat();
+    if (!handlers.length || !handlers.every((fn) => typeof fn === 'function')) {
+      throw new RouteLoadError(`${rel}: "export ${method}" must be a function or an array of functions`, { code: 'ROUTE_INVALID_EXPORT' });
+    }
+    router[method.toLowerCase()]('/', ...handlers);
+    count++;
+  }
+  // `export const get` is a typo that would otherwise be silently ignored
+  for (const method of HTTP_METHODS) {
+    if (typeof mod[method.toLowerCase()] === 'function' && mod[method] === undefined) {
+      log.warn(`[routes] ${rel}: "export ${method.toLowerCase()}" is ignored, method exports are upper case: "export const ${method}"`);
+    }
+  }
+  return count;
+}
+
 export async function loadRoutes(app, ctx) {
   const base = ctx.abs(ctx.config.dirs.routes);
-  const { routes, problems } = await scanRoutes(base, ctx.root);
+  const { routes, middleware, problems } = await scanRoutes(base, ctx.root);
   if (problems.length) {
     throw new RouteLoadError(`Invalid route files:\n  - ${problems.map((p) => p.message).join('\n  - ')}`, {
       code: problems[0].code,
@@ -19,27 +59,36 @@ export async function loadRoutes(app, ctx) {
     });
   }
 
-  for (const route of routes) {
-    const mod = await imp(route.file);
+  // _middleware.js: runs before the routes at or below its folder, shallow before deep. It is
+  // mounted before every route, so a guard cannot be skipped by a route that is matched earlier.
+  // A broken guard stops the start-up: skipping it silently would leave the routes open.
+  for (const mw of middleware) {
+    const mod = await imp(mw.file);
     if (typeof mod.default !== 'function') {
-      ctx.log.warn(`[routes] ${route.rel}: no default export function(router, ctx), skipped`);
-      continue;
+      throw new RouteLoadError(`${mw.rel}: _middleware.js must export default function(router, ctx)`, { code: 'ROUTE_INVALID_MIDDLEWARE' });
     }
     const router = express.Router({ mergeParams: true });
     const mounts = trackMounts(router);
     await mod.default(router, ctx);
-    app.use(route.url, router);
+    // client/ has no URL prefix, so its middleware would also see /api: that one has its own folder
+    const scoped = mw.group === 'client' && mw.url === '/' ? (req, res, next) => (isApiUrl(req.path) ? next() : router(req, res, next)) : router;
+    app.use(mw.url, scoped);
+    record(ctx, mw.url, mw.rel, router, mounts);
+  }
 
-    // Remember every method + path (nested routers included) so the startup banner can list them
-    for (const r of collectRoutes(router, mounts)) {
-      ctx.routes.push({
-        method: r.method,
-        path: (route.url === '/' ? '' : route.url) + (r.path === '/' ? '' : r.path) || '/',
-        file: route.rel,
-        ...(r.approximate && { approximate: true }),
-        ...(r.pattern && { pattern: true }),
-      });
+  for (const route of routes) {
+    const mod = await imp(route.file);
+    const hasMethods = HTTP_METHODS.some((m) => mod[m] !== undefined);
+    if (typeof mod.default !== 'function' && !hasMethods) {
+      ctx.log.warn(`[routes] ${route.rel}: no default export function(router, ctx) and no method exports (GET, POST, ...), skipped`);
+      continue;
     }
+    const router = express.Router({ mergeParams: true });
+    const mounts = trackMounts(router);
+    if (typeof mod.default === 'function') await mod.default(router, ctx);
+    mountMethodExports(router, mod, route.rel, ctx.log);
+    app.use(route.url, router);
+    record(ctx, route.url, route.rel, router, mounts);
   }
 }
 

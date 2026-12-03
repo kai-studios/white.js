@@ -7,7 +7,10 @@ import { loadRoutes, loadPlugins } from './loader.js';
 import { createLogger } from './logger.js';
 import { etaEngine } from '../http/views.js';
 import { errorPage } from '../http/pages.js';
-import { securityHeaders, originCheck, rateLimiters, bodyParsers } from '../http/security.js';
+import { securityHeaders, originCheck, rateLimiters, bodyParsers, cookieParsers } from '../http/security.js';
+import { corsMiddleware } from '../http/cors.js';
+import { wantsJson } from '../http/negotiate.js';
+import { duration } from '../utils/duration.js';
 import { json, url, createAsset, createHelpers } from '../http/helpers.js';
 import { createCache } from '../utils/cache.js';
 import { liveReload } from '../dev/livereload.js';
@@ -75,11 +78,32 @@ export async function createApp(config, root = process.cwd()) {
     // Service-to-service infrastructure (signed calls, peers, events); only when `mesh` is configured
     ctx.mesh = createMesh(config, ctx) ?? undefined;
 
+    for (const warning of config.warnings ?? []) log.warn(warning);
+
     const viewsDir = abs(config.dirs.views);
     const publicDir = abs(config.dirs.public);
-    const hasErrorView = fs.existsSync(path.join(viewsDir, 'error.eta'));
+
+    // views/404.eta, views/500.eta ... for one status, views/error.eta for the rest. Looked up on
+    // every error in development (so a new file works at once) and remembered in production.
+    const errorViews = new Map();
+    const errorView = (status) => {
+      for (const name of [String(status), 'error']) {
+        if (!dev && errorViews.has(name)) {
+          if (errorViews.get(name)) return name;
+          continue;
+        }
+        const found = fs.existsSync(path.join(viewsDir, `${name}.eta`));
+        errorViews.set(name, found);
+        if (found) return name;
+      }
+      return null;
+    };
 
     app.disable('x-powered-by');
+    // Extra members of every req: req.ctx (the app context, for middleware and method handlers that
+    // are not given it as an argument) and req.wantsJson (does this client expect JSON, not HTML?)
+    app.request.ctx = ctx;
+    Object.defineProperty(app.request, 'wantsJson', { get() { return wantsJson(this); } });
     app.locals.dev = dev;
     app.locals.mesh = ctx.mesh;
     // Template helpers: it.w.json(data), it.w.url(value), it.w.asset('/css/style.css'),
@@ -111,8 +135,25 @@ export async function createApp(config, root = process.cwd()) {
     if (process.env.NODE_ENV === 'development' && config.dev?.reload !== false) liveReload(app, ctx);
 
     mount(securityHeaders(config, dev));
-    app.use(compression());
-    app.use(express.static(publicDir, { maxAge: dev ? 0 : '7d' }));
+    mount(corsMiddleware(config)); // before rate limits and the CSRF check: a preflight must always be answered
+    if (config.compression !== false) app.use(compression(config.compression === true ? undefined : config.compression));
+
+    if (config.static !== false) {
+      // Files requested with a content hash (?v=..., from it.w.asset) never change under that URL:
+      // browsers and CDNs may keep them for a year. Other files use the shorter static.maxAge.
+      const versioned = duration(config.static.versioned);
+      app.use(
+        express.static(publicDir, {
+          maxAge: dev ? 0 : duration(config.static.maxAge),
+          setHeaders: (res) => {
+            const v = res.req?.query?.v;
+            if (!dev && versioned > 0 && typeof v === 'string' && /^[\w-]{6,}$/.test(v)) {
+              res.set('Cache-Control', `public, max-age=${Math.floor(versioned / 1000)}, immutable`);
+            }
+          },
+        }),
+      );
+    }
 
     // Request log (static files are not logged)
     const quiet = new Set([config.health?.path, config.health?.readyPath]);
@@ -149,6 +190,8 @@ export async function createApp(config, root = process.cwd()) {
       });
     }
 
+    mount(cookieParsers(config));
+
     // Calls between services are authenticated by signature and have their own failure limit
     mount(rateLimiters(config, ctx.mesh && ((req) => ctx.mesh.isInternal(req))));
     mount(originCheck(config));
@@ -168,14 +211,23 @@ export async function createApp(config, root = process.cwd()) {
     await loadPlugins(app, ctx);
     await loadRoutes(app, ctx);
 
-    // Sends JSON or HTML depending on the Accept header
+    // Sends JSON or HTML, see wantsJson(). HTML: views/<status>.eta, then views/error.eta (which receive
+    // { status, message, requestId }), then the built-in page.
     const sendError = (req, res, status, message, details) => {
       res.status(status);
-      if (req.accepts(['html', 'json']) === 'json') {
+      if (wantsJson(req)) {
         return res.json({ error: message, ...(details && { details }), requestId: req.id });
       }
-      if (hasErrorView) return res.render('error', { status, message });
-      return res.type('html').send(errorPage(status, message));
+      const view = errorView(status);
+      if (!view) return res.type('html').send(errorPage(status, message, req.id));
+      // a broken error view must not turn one error into another: fall back to the built-in page
+      return res.render(view, { status, message, requestId: req.id }, (err, html) => {
+        if (err) {
+          req.log.error({ err }, `The error view "${view}" failed to render`);
+          return res.type('html').send(errorPage(status, message, req.id));
+        }
+        res.send(html);
+      });
     };
 
     // 404 and error handler

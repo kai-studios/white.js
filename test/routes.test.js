@@ -17,7 +17,7 @@ const scan = async (files) => {
 };
 
 test('a missing routes folder, or a missing group folder, is not an error', async () => {
-  assert.deepEqual(await scan({}), { routes: [], problems: [] });
+  assert.deepEqual(await scan({}), { routes: [], middleware: [], problems: [] });
   const only = await scan({ 'routes/api/users.js': route });
   assert.deepEqual(only.problems, []);
   assert.deepEqual(only.routes.map((r) => r.url), ['/api/users']);

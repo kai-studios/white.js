@@ -5,9 +5,18 @@ import { addPlugin } from '../config-edit.js';
 
 const USAGE = `Usage:
   white make route <path> [--api] [--no-view]   white make route blog/[slug]
+  white make middleware <folder>                white make middleware api/admin
   white make plugin <name>                      white make plugin analytics`;
 
-const NAME = /^[A-Za-z0-9_[\]-]+(?:\/[A-Za-z0-9_[\]-]+)*$/;
+// A segment is a name, [param] or [...catchall]. Dots are allowed only in the catch-all form, so
+// that "..", and with it a path outside the project, can never be written.
+const SEGMENT = '(?:\\[\\.\\.\\.[A-Za-z0-9_]+\\]|[A-Za-z0-9_[\\]-]+)';
+const NAME = new RegExp(`^${SEGMENT}(?:/${SEGMENT})*$`);
+
+// [id] -> :id, [...rest] -> *rest (Express 5), anything else unchanged
+const toUrlSegment = (s) => s.replace(/^\[\.\.\.(.+)\]$/, '*$1').replace(/^\[(.+)\]$/, ':$1');
+// [id] and [...rest] -> id and rest, for view names and req.params
+const bare = (s) => s.replace(/^\[(?:\.\.\.)?(.+)\]$/, '$1');
 
 function write(root, rel, content, created) {
   const file = path.join(root, rel);
@@ -29,15 +38,15 @@ export function makeFiles(kind, name, { api = false, view = true, dirs = {} } = 
     const rel = `${routes}/${api ? 'api' : 'client'}/${name}.js`;
     const segments = name.split('/');
     const isIndex = segments.at(-1) === 'index';
-    const urlParts = segments.map((s) => s.replace(/^\[(.+)\]$/, ':$1')).filter((s, i, all) => !(i === all.length - 1 && s === 'index'));
+    const urlParts = segments.map(toUrlSegment).filter((s, i, all) => !(i === all.length - 1 && s === 'index'));
     const url = (api ? '/api' : '') + '/' + urlParts.join('/');
 
     if (api) {
       write(root, rel, `export default (router) => {\n  router.get('/', (req, res) => {\n    res.json({ ok: true });\n  });\n};\n`, created);
     } else {
-      const viewName = segments.map((s) => s.replace(/^\[(.+)\]$/, '$1')).join('/');
+      const viewName = segments.map(bare).join('/');
       const title = viewName.split('/').at(-1).replace(/[-_]/g, ' ').replace(/^./, (c) => c.toUpperCase());
-      const params = [...name.matchAll(/\[(.+?)\]/g)].map((m) => m[1]);
+      const params = [...name.matchAll(/\[(?:\.\.\.)?(.+?)\]/g)].map((m) => m[1]);
       const data = [`title: '${title === 'Index' ? 'Home' : title}'`, ...params.map((p) => `${p}: req.params.${p}`)].join(', ');
       write(root, rel, `export default (router) => {\n  router.get('/', (req, res) => {\n    res.render('${viewName}', { ${data} });\n  });\n};\n`, created);
       if (view) {
@@ -48,6 +57,21 @@ export function makeFiles(kind, name, { api = false, view = true, dirs = {} } = 
       }
     }
     return { created, url: isIndex && urlParts.length === 0 ? (api ? '/api' : '/') : url };
+  }
+
+  if (kind === 'middleware') {
+    const [group, ...rest] = name.split('/');
+    if (!['api', 'client'].includes(group)) throw new Error(`A middleware folder starts with its group: "api" or "client" (for example api/admin), not "${group}".`);
+    if (rest.some((s) => s.startsWith('[...'))) throw new Error('A middleware folder cannot be a catch-all.');
+    const rel = `${routes}/${name}/_middleware.js`;
+    write(
+      root,
+      rel,
+      `// Runs before every route in this folder and below it (parent folders first).\n// A route that answers by itself (res.json, res.redirect) ends the chain; call next() to continue.\nexport default (router, ctx) => {\n  router.use((req, res, next) => {\n    next();\n  });\n};\n`,
+      created,
+    );
+    const url = '/' + [group === 'api' ? 'api' : '', ...rest.map(toUrlSegment)].filter(Boolean).join('/');
+    return { created, url: `${url}${rest.length || group === 'api' ? '/…' : ' (every page)'}` };
   }
 
   if (kind === 'plugin') {
@@ -62,7 +86,7 @@ export function makeFiles(kind, name, { api = false, view = true, dirs = {} } = 
     return { created, entry: `./${rel}` };
   }
 
-  throw new Error(`Unknown kind "${kind}". Use "route" or "plugin".`);
+  throw new Error(`Unknown kind "${kind}". Use "route", "middleware" or "plugin".`);
 }
 
 export async function makeCommand(args, root = process.cwd()) {

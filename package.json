@@ -1,6 +1,6 @@
 {
   "name": "white-js",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "A thin, fast framework on top of Express, built for sites and services that talk to each other",
   "license": "ISC",
   "repository": {
@@ -12,7 +12,11 @@
     "express",
     "web",
     "microservices",
-    "service-mesh"
+    "service-mesh",
+    "cors",
+    "typescript",
+    "file-based-routing",
+    "middleware"
   ],
   "homepage": "https://github.com/kai-studios/white.js#readme",
   "bugs": {
@@ -20,8 +24,14 @@
   },
   "type": "module",
   "exports": {
-    ".": "./src/index.js",
-    "./test": "./src/test.js"
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./test": {
+      "types": "./src/test.d.ts",
+      "default": "./src/test.js"
+    }
   },
   "bin": {
     "white": "bin/white.js",
@@ -30,13 +40,16 @@
   "files": [
     "bin",
     "src",
-    "docs"
+    "docs",
+    "CHANGELOG.md"
   ],
   "engines": {
     "node": ">=20.12"
   },
   "dependencies": {
     "compression": "^1.8.0",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.6",
     "eta": "^3.5.0",
     "express": "^5.1.0",
     "express-rate-limit": "^8.7.4",
@@ -46,6 +59,21 @@
     "semver": "^7.8.6"
   },
   "scripts": {
-    "test": "node --test --test-timeout=20000 test/*.test.js"
+    "test": "node --test --test-timeout=20000 test/*.test.js",
+    "test:types": "tsc -p test/types"
+  },
+  "types": "./src/index.d.ts",
+  "peerDependencies": {
+    "@types/express": "^5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@types/express": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
   }
 }

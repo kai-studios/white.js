@@ -55,6 +55,11 @@ function coreConfig(config) {
   out.push(trustProxy === false ? item('info', 'trustProxy is off', 'the client address is the socket address. Behind a reverse proxy set trustProxy to the number of proxies (1) or to their addresses') : item('ok', 'trustProxy is set'));
   if (requestId.accept === 'always') out.push(item('warning', 'requestId.accept is "always"', 'any client can choose the id that appears in your logs. Use "trusted" together with trustProxy'));
   else out.push(item('ok', `request ids: ${requestId.accept === 'never' ? 'always generated' : 'accepted from trusted proxies'}`));
+  for (const warning of config.warnings ?? []) out.push(item('warning', warning, 'a misspelled setting is ignored, and the default is used instead'));
+  if (config.security?.cors) {
+    const origin = [].concat(config.security.cors === true ? '*' : config.security.cors.origin ?? '*');
+    out.push(origin.includes('*') ? item('info', 'CORS answers every origin', 'fine for a public API without cookies; list the origins in security.cors.origin otherwise') : item('ok', `CORS allows ${origin.length} origin${origin.length === 1 ? '' : 's'}`));
+  }
   out.push(shutdownTimeout < 1000 ? item('warning', `shutdownTimeout is ${shutdownTimeout} ms`, 'requests and onClose handlers may be cut off') : item('ok', `shutdownTimeout ${shutdownTimeout} ms`));
   return out;
 }
@@ -65,7 +70,13 @@ async function loader(root, config, pkg, scan) {
     const dir = path.join(root, config.dirs[key]);
     out.push(fs.existsSync(dir) ? item('ok', `${label}: ${config.dirs[key]}`) : item(key === 'routes' ? 'warning' : 'warning', `${label}: ${config.dirs[key]} does not exist`));
   }
-  if (fs.existsSync(path.join(root, config.dirs.views)) && !fs.existsSync(path.join(root, config.dirs.views, 'error.eta'))) out.push(item('info', 'no error.eta view', 'a built-in error page is used'));
+  const viewsPath = path.join(root, config.dirs.views);
+  if (fs.existsSync(viewsPath)) {
+    const present = fs.readdirSync(viewsPath).filter((f) => /^(error|[45]\d\d)\.eta$/.test(f));
+    if (!present.includes('error.eta')) {
+      out.push(present.length ? item('ok', `error views: ${present.join(', ')}`, 'other statuses use the built-in error page; add error.eta to cover them') : item('info', 'no error.eta view', 'a built-in error page is used; add error.eta, or 404.eta and 500.eta'));
+    }
+  }
 
   // routes: layout, groups, parameter names, conflicts. Route files are not imported.
   let routes = [];
@@ -74,6 +85,7 @@ async function loader(root, config, pkg, scan) {
     routes = result.routes;
     for (const p of result.problems) out.push(item('error', p.code === 'ROUTE_CONFLICT' ? 'route conflict' : p.code === 'ROUTE_UNKNOWN_GROUP' ? 'unknown route group' : 'invalid route file', p.message));
     if (!result.problems.length) out.push(item('ok', `${routes.length} route file${routes.length === 1 ? '' : 's'}, layout is valid`));
+    if (result.middleware.length) out.push(item('ok', `${result.middleware.length} _middleware.js file${result.middleware.length === 1 ? '' : 's'}`, result.middleware.map((m) => `${m.rel} (${m.url})`).join(', ')));
     for (const { static: s, dynamic: d } of shadowedPairs(routes)) out.push(item('info', `${s.url} and ${d.url} can match the same URL`, `${s.rel} is mounted first, so it wins; ${d.rel} handles the rest`));
   } catch (error) {
     out.push(item('error', 'the routes folder cannot be read', error.message));
